@@ -1,11 +1,68 @@
-import { describe, expect, it, vi } from 'vitest'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../lib/logger', () => ({
   createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() })
 }))
 vi.mock('../ssh-tunnel-service', () => ({ createTunnel: vi.fn(), closeTunnel: vi.fn() }))
 
-import { identityClause } from '../pg-export'
+/**
+ * Minimal pg.Client stand-in: every query returns the rows the fixture assigns
+ * to the SQL it matches, so an export can be driven end to end without a
+ * server. The class lives inside the `vi.mock` factory because those are
+ * lifted above the imports; the tests reach the instances through the mocked
+ * module's static `last`.
+ */
+vi.mock('pg', () => {
+  class FakePgClient {
+    static last: FakePgClient | null = null
+    queries: string[] = []
+    rowsByMatch: Array<[RegExp, unknown[]]> = []
+
+    constructor() {
+      FakePgClient.last = this
+    }
+
+    async connect(): Promise<void> {
+      return
+    }
+
+    async end(): Promise<void> {
+      return
+    }
+
+    respond(match: RegExp, rows: unknown[]): void {
+      this.rowsByMatch.push([match, rows])
+    }
+
+    async query(sql: string): Promise<{ rows: unknown[]; fields: unknown[] }> {
+      this.queries.push(sql)
+      for (const [match, rows] of this.rowsByMatch) {
+        if (match.test(sql)) return { rows, fields: [] }
+      }
+      return { rows: [], fields: [] }
+    }
+  }
+
+  return { Client: FakePgClient, types: { setTypeParser: vi.fn() } }
+})
+
+import { identityClause, pgExport, schemaCreationStatements } from '../pg-export'
+import { Client } from 'pg'
+import type { ConnectionConfig, PgExportOptions } from '@shared/index'
+
+interface FakeClient {
+  queries: string[]
+  respond(match: RegExp, rows: unknown[]): void
+}
+
+function activeClient(): FakeClient {
+  const client = (Client as unknown as { last: FakeClient | null }).last
+  if (!client) throw new Error('pgExport did not construct a client')
+  return client
+}
 
 describe('identityClause', () => {
   it('keeps the sequence name and options', () => {
@@ -44,5 +101,155 @@ describe('identityClause', () => {
 
   it('falls back to the defaults without a sequence', () => {
     expect(identityClause('ALWAYS', null)).toBe(' GENERATED ALWAYS AS IDENTITY')
+  })
+})
+
+describe('schemaCreationStatements', () => {
+  it('creates every schema except public', () => {
+    expect(schemaCreationStatements(['public', 'App', 'reporting'])).toEqual([
+      'CREATE SCHEMA IF NOT EXISTS "App";',
+      'CREATE SCHEMA IF NOT EXISTS reporting;'
+    ])
+  })
+
+  it('quotes names that would otherwise fold to lowercase', () => {
+    expect(schemaCreationStatements(['Sales Data'])).toEqual([
+      'CREATE SCHEMA IF NOT EXISTS "Sales Data";'
+    ])
+  })
+
+  it('escapes embedded double quotes', () => {
+    expect(schemaCreationStatements(['we"ird'])).toEqual(['CREATE SCHEMA IF NOT EXISTS "we""ird";'])
+  })
+
+  it('returns nothing when only public is exported', () => {
+    expect(schemaCreationStatements(['public'])).toEqual([])
+    expect(schemaCreationStatements([])).toEqual([])
+  })
+})
+
+const baseOptions: PgExportOptions = {
+  mode: 'schema-only',
+  schemas: [],
+  tables: [],
+  excludeTables: [],
+  includeTypes: false,
+  includeSequences: false,
+  includeFunctions: false,
+  includeViews: false,
+  dataBatchSize: 100,
+  includeDropStatements: false,
+  includeTransaction: false
+}
+
+const baseConfig: ConnectionConfig = {
+  id: 'test',
+  name: 'test',
+  host: 'localhost',
+  port: 5432,
+  database: 'appdb',
+  dbType: 'postgresql',
+  dstPort: 5432
+}
+
+describe('pgExport schema creation', () => {
+  let workDir: string
+
+  beforeEach(async () => {
+    workDir = await mkdtemp(join(tmpdir(), 'data-peek-export-'))
+    ;(Client as unknown as { last: FakeClient | null }).last = null
+  })
+
+  afterEach(async () => {
+    await rm(workDir, { recursive: true, force: true })
+  })
+
+  it('creates a non-public schema before the tables that use it', async () => {
+    const seen: FakeClient[] = []
+    const run = pgExport(
+      baseConfig,
+      { ...baseOptions, mode: 'schema-only' },
+      join(workDir, 'dump.sql'),
+      () => {},
+      { cancelled: false }
+    )
+    // The client is constructed synchronously before the first await.
+    seen.push(activeClient())
+    const client = seen[0]
+    client.respond(/FROM pg_namespace/, [{ schema: 'public' }, { schema: 'App' }])
+    client.respond(/FROM pg_tables/, [{ schema: 'App', name: 'Orders' }])
+    client.respond(/FROM information_schema.columns/, [
+      { column_name: 'id', udt_name: 'int4', is_nullable: 'NO', data_type: 'integer' }
+    ])
+
+    expect((await run).success).toBe(true)
+    const dump = await readFile(join(workDir, 'dump.sql'), 'utf8')
+
+    expect(dump).toContain('CREATE SCHEMA IF NOT EXISTS "App";')
+    expect(dump).not.toContain('CREATE SCHEMA IF NOT EXISTS public;')
+    expect(dump.indexOf('CREATE SCHEMA IF NOT EXISTS "App";')).toBeLessThan(
+      dump.indexOf('CREATE TABLE "App"."Orders"')
+    )
+  })
+
+  it('writes no schema section in data-only mode', async () => {
+    const run = pgExport(
+      baseConfig,
+      { ...baseOptions, mode: 'data-only' },
+      join(workDir, 'dump.sql'),
+      () => {},
+      { cancelled: false }
+    )
+    const client = activeClient()
+    client.respond(/FROM pg_namespace/, [{ schema: 'App' }])
+    client.respond(/FROM pg_tables/, [{ schema: 'App', name: 'Orders' }])
+
+    expect((await run).success).toBe(true)
+    const dump = await readFile(join(workDir, 'dump.sql'), 'utf8')
+
+    expect(dump).not.toContain('CREATE SCHEMA')
+    expect(client.queries.some((sql) => /FROM pg_namespace/.test(sql))).toBe(false)
+  })
+
+  it('honours the schema filter', async () => {
+    const run = pgExport(
+      baseConfig,
+      { ...baseOptions, mode: 'schema-only', schemas: ['App'] },
+      join(workDir, 'dump.sql'),
+      () => {},
+      { cancelled: false }
+    )
+    const client = activeClient()
+    client.respond(/FROM pg_namespace/, [
+      { schema: 'public' },
+      { schema: 'App' },
+      { schema: 'reporting' }
+    ])
+    client.respond(/FROM pg_tables/, [{ schema: 'App', name: 'Orders' }])
+
+    expect((await run).success).toBe(true)
+    const dump = await readFile(join(workDir, 'dump.sql'), 'utf8')
+
+    expect(dump).toContain('CREATE SCHEMA IF NOT EXISTS "App";')
+    expect(dump).not.toContain('reporting')
+  })
+
+  it('emits nothing when every exported table lives in public', async () => {
+    const run = pgExport(
+      baseConfig,
+      { ...baseOptions, mode: 'schema-only' },
+      join(workDir, 'dump.sql'),
+      () => {},
+      { cancelled: false }
+    )
+    const client = activeClient()
+    client.respond(/FROM pg_namespace/, [{ schema: 'public' }])
+    client.respond(/FROM pg_tables/, [{ schema: 'public', name: 'users' }])
+
+    expect((await run).success).toBe(true)
+    const dump = await readFile(join(workDir, 'dump.sql'), 'utf8')
+
+    expect(dump).not.toContain('CREATE SCHEMA')
+    expect(dump).toContain('CREATE TABLE public.users')
   })
 })

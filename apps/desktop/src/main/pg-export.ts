@@ -27,6 +27,21 @@ function qualifiedName(schema: string, name: string): string {
   return `${quoteIdent(schema)}.${quoteIdent(name)}`
 }
 
+/**
+ * `CREATE SCHEMA` statements for the schemas the dump writes into.
+ *
+ * Tables, types and views in a non-public schema are exported with qualified
+ * names (`"App"."Orders"`), so restoring into an empty database fails with
+ * `schema "App" does not exist` unless the schema is created first. `public`
+ * exists in every new database and is skipped; the rest is created
+ * idempotently so the dump can also be replayed over an existing database.
+ */
+export function schemaCreationStatements(schemas: string[]): string[] {
+  return schemas
+    .filter((name) => name !== 'public')
+    .map((name) => `CREATE SCHEMA IF NOT EXISTS ${quoteIdent(name)};`)
+}
+
 export interface IdentitySequence {
   /** Qualified name as returned by pg_get_serial_sequence */
   name: string
@@ -167,6 +182,36 @@ export async function pgExport(
 
     if (options.includeTransaction) {
       emit(`BEGIN;\n\n`)
+    }
+
+    // ── 0. Schemas ──────────────────────────────────────────────────────────
+    // Every object below is written with its schema qualification, so the
+    // schema has to exist before the first CREATE TYPE or CREATE TABLE.
+    // public is always there; the others come from the database's own
+    // namespaces, filtered the same way the object queries are.
+    if (options.mode !== 'data-only') {
+      const schemasResult = await client.query(`
+        SELECT nspname as schema
+        FROM pg_namespace
+        WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+          AND nspname NOT LIKE 'pg_temp_%'
+          AND nspname NOT LIKE 'pg_toast_temp_%'
+        ORDER BY nspname
+      `)
+
+      const schemasToCreate = schemaCreationStatements(
+        schemasResult.rows
+          .map((row: { schema: string }) => row.schema)
+          .filter((schema: string) => shouldIncludeSchema(schema, options.schemas))
+      )
+
+      if (schemasToCreate.length > 0) {
+        emit(`--\n-- Schemas\n--\n\n`)
+        for (const statement of schemasToCreate) {
+          emit(`${statement}\n`)
+        }
+        emit('\n')
+      }
     }
 
     // ── 1. Custom Types (ENUMs, composites, domains, ranges) ────────────────
